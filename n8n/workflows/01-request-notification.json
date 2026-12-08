@@ -1,0 +1,117 @@
+{
+  "name": "LendLoop - 01 Request Notification (HMAC Verified)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-request-events",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "webhook-request-event",
+      "name": "Webhook: Loan Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_WEBHOOK_SECRET;\nif (!secret) throw new Error('LENDLOOP_WEBHOOK_SECRET is not configured');\n\nconst headers = $input.first().json.headers || {};\nconst timestamp = headers['x-lendloop-timestamp'];\nconst signature = headers['x-lendloop-signature'];\nconst rawBody = $input.first().binary?.data\n  ? Buffer.from($input.first().binary.data.data, 'base64').toString('utf8')\n  : JSON.stringify($input.first().json.body);\n\nif (!timestamp || !signature) {\n  throw new Error('Missing HMAC signature or timestamp headers');\n}\n\nconst nowSec = Math.floor(Date.now() / 1000);\nif (Math.abs(nowSec - Number(timestamp)) > 300) {\n  throw new Error('Webhook timestamp outside 5-minute replay window');\n}\n\nconst expected = 'sha256=' + crypto\n  .createHmac('sha256', secret)\n  .update(`${timestamp}.${rawBody}`)\n  .digest('hex');\n\nconst a = Buffer.from(signature.toLowerCase());\nconst b = Buffer.from(expected.toLowerCase());\nif (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n  throw new Error('Invalid HMAC-SHA256 webhook signature');\n}\n\nconst payload = JSON.parse(rawBody);\nreturn [{\n  json: {\n    verified: true,\n    idempotencyKey: payload.idempotencyKey,\n    event: payload.event,\n    status: payload.status,\n    toolName: payload.toolName,\n    startDate: payload.startDate,\n    endDate: payload.endDate,\n    recipientName: payload.recipient?.name || 'Neighbor',\n    recipientEmail: payload.recipient?.email || '',\n    actorName: payload.actorName || 'Neighbor'\n  }\n}];"
+      },
+      "id": "code-verify-hmac",
+      "name": "Verify HMAC-SHA256 & Replay Window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst templates = {\n  'loan.requested': `Hi ${item.recipientName}, ${item.actorName} requested to borrow \"${item.toolName}\" (${item.startDate} to ${item.endDate}).`,\n  'loan.approved': `Hi ${item.recipientName}, ${item.actorName} approved your borrow request for \"${item.toolName}\" (${item.startDate} to ${item.endDate}).`,\n  'loan.declined': `Hi ${item.recipientName}, ${item.actorName} declined your borrow request for \"${item.toolName}\".`,\n  'loan.returned': `Hi ${item.recipientName}, \"${item.toolName}\" has been marked as returned by ${item.actorName}.`\n};\n\nconst message = templates[item.event] || `LendLoop update for \"${item.toolName}\": status is now ${item.status}.`;\n\n// Structured mock delivery log (no PII leakage beyond recipient display name)\nconsole.log(JSON.stringify({\n  channel: $env.NOTIFICATION_SLACK_WEBHOOK_URL ? 'slack' : 'mock_log',\n  idempotencyKey: item.idempotencyKey,\n  event: item.event,\n  message\n}));\n\nreturn [{ json: { ...item, message, slackUrl: $env.NOTIFICATION_SLACK_WEBHOOK_URL || '' } }];"
+      },
+      "id": "code-compose-notification",
+      "name": "Compose Minimal Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [740, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.slackUrl }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "if-slack-configured",
+      "name": "Slack Webhook Configured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [980, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.slackUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: $json.message }) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "http-send-slack",
+      "name": "Send Notification (Slack)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1220, 220]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, idempotencyKey: $json.idempotencyKey, delivered: true }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-ok",
+      "name": "Respond 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1460, 300]
+    }
+  ],
+  "connections": {
+    "Webhook: Loan Event": {
+      "main": [[{ "node": "Verify HMAC-SHA256 & Replay Window", "type": "main", "index": 0 }]]
+    },
+    "Verify HMAC-SHA256 & Replay Window": {
+      "main": [[{ "node": "Compose Minimal Notification", "type": "main", "index": 0 }]]
+    },
+    "Compose Minimal Notification": {
+      "main": [[{ "node": "Slack Webhook Configured?", "type": "main", "index": 0 }]]
+    },
+    "Slack Webhook Configured?": {
+      "main": [
+        [{ "node": "Send Notification (Slack)", "type": "main", "index": 0 }],
+        [{ "node": "Respond 200 OK", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send Notification (Slack)": {
+      "main": [[{ "node": "Respond 200 OK", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "LendLoop - 03 Error Handler"
+  },
+  "active": false
+}
